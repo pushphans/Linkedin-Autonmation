@@ -1,0 +1,14 @@
+# Dependencies
+node_modules/
+
+# Build output
+frontend/dist/
+dist/
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local dev DB (SQLite fallback)
+backend/data/
