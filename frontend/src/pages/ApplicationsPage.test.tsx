@@ -24,5 +24,6 @@ describe("ApplicationsPage", () => {
   it("lists applications with status", async () => {
     render(<ApplicationsPage />);
     expect(await screen.findByText("applied")).toBeTruthy();
+    expect(screen.getByText("j1")).toBeTruthy();
   });
 });

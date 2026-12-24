@@ -15,6 +15,7 @@ export default function ApplicationsPage() {
       <ul>
         {applications.map((a) => (
           <li key={a.id}>
+            <span>{a.job_id}</span>
             <span>{a.status}</span>
           </li>
         ))}

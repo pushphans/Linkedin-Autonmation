@@ -30,6 +30,7 @@ export default function OutreachPage() {
           <li key={m.id}>
             <span>{m.channel}</span>
             <span>{m.subject}</span>
+            <span>{m.to}</span>
             <span>{m.status}</span>
           </li>
         ))}

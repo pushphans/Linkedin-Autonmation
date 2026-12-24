@@ -26,6 +26,7 @@ const responses = {
       sent_at: null,
       run_id: null,
       error_message: null,
+      to: "hr@acme.com",
     },
   ],
 };
@@ -39,5 +40,6 @@ describe("OutreachPage", () => {
     expect(screen.getByText("b@acme.com")).toBeTruthy();
     expect(screen.getByText("Hello")).toBeTruthy();
     expect(screen.getByText("sent")).toBeTruthy();
+    expect(screen.getByText("hr@acme.com")).toBeTruthy();
   });
 });

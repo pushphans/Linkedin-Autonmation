@@ -49,6 +49,7 @@ export interface MessageRecord {
   sent_at: string | null;
   run_id: string | null;
   error_message: string | null;
+  to?: string | null;
 }
 
 export interface ActivityRecord {
