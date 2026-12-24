@@ -13,7 +13,7 @@ Guidance for agents working in this repo. Full docs: [docs/README.md](docs/READM
 
 ## Layout
 
-- `backend/app/` — production Python modules (pure logic + SQLite layer: `jobs`, `applications`, `config`, `resumes`, `db`, `graph`, `nodes`, `tools`, `scheduler`).
+- `backend/app/` — production Python modules (pure logic + SQLite layer: `jobs`, `applications`, `config`, `resumes`, `db`, `graph`, `nodes`, `tools`, `scheduler`, `applyflow`, `exports`).
 - `backend/tests/` — pytest tests, one file per module.
 - `frontend/` — Vite + React app (API client in `frontend/src/api.ts`, pages in `frontend/src/pages/`).
 - `pytest.ini` — `pythonpath = backend`, `testpaths = backend/tests`.

@@ -8,8 +8,8 @@ The backend runs one LangGraph workflow. LangGraph owns sequencing; the LLM (a D
 START -> ingest -> discover_jobs -> reason
                      |          |
                      |          v
-                     |    apply_jobs  (processes selected_jobs; no-op if empty)
-                     |    outreach    (processes contacts; no-op if empty)
+                     |    apply_jobs  (Easy Apply jobs via apply tool)
+                     |    outreach    (non-Easy-Apply jobs: cold email to HR)
                      v
                   persist -> END
 ```
@@ -55,16 +55,16 @@ class PipelineState(TypedDict, total=False):
 
 | Node | Responsibility | Side effects |
 |---|---|---|
-| `ingest` | Load settings from Supabase; load the active resume. If no active resume → record error and stop (resume must be uploaded first). | Reads Supabase; may raise `MissingResumeError`. |
+| `ingest` | Load settings from Supabase; load the active resume (must be verifiable: contain content or a file). If no active resume → record error and stop (resume must be uploaded first). | Reads Supabase; may raise `MissingResumeError`. |
 | `discover_jobs` | Call the `search_jobs` tool (Playwright LinkedIn search; optional SerpAPI). Dedupe by job URL. | Fills `state.jobs`. |
-| `reason` | Deep Agents node. Given resume + jobs: score matches (threshold, top N per config), select jobs to apply, find recruiter contacts (from job data / Gmail search / LinkedIn search), draft outreach messages. | Writes `state.matches`, `state.selected_jobs`, `state.contacts`, `state.messages` (drafts). |
-| `apply_jobs` | For each job in `selected_jobs`: call `apply_job_on_linkedin` tool (no-op if empty). Respect caps (max applies/day, already-applied dedupe). Set application status: `applied` / `skipped` / `failed` / `already_applied`. | Fills `state.applications`. |
-| `outreach` | For each contact: resolve channel (email if email found via Gmail search; else `linkedin_dm` if profile found; else `pending`). Send via Gmail API (email) or LinkedIn automation (DM). | Fills `state.messages`. |
-| `persist` | Upsert jobs, applications, contacts, messages to Supabase; write `activity_logs`. | DB writes. |
+| `reason` | Match jobs to the resume (keyword overlap between job text and resume content); select matching jobs. | Writes `state.matches`, `state.selected_jobs`. |
+| `apply_jobs` | For each selected job that is an Easy Apply: call the `apply_job_on_linkedin` tool; each successful call records an application with status `applied`. | Fills `state.applications`. |
+| `outreach` | For each selected job that is not an Easy Apply: find the company HR contact (from outreach contacts) and draft a cold email with the resume attached; send via `send_email_via_gmail` if available (status `sent`), otherwise `draft`. | Fills `state.messages`, `state.contacts`. |
+| `persist` | Upsert jobs, applications, contacts, messages to Supabase; write `activity_logs`; export applied jobs to CSV when `APPLY_EXPORT_CSV` is set. | DB writes; CSV export. |
 
 ## Deep Agents node (`reason`)
 
-The reasoning node is a Deep Agent created with `create_deep_agent` (from the `deepagents` package). It receives the resume + job list in the user message, and has access to tools (search jobs, read resume, search Gmail, search LinkedIn). Deterministic actions (apply, send) are still executed by tool code, not by the model.
+The reasoning node is currently implemented deterministically (job-to-resume matching via `app.applyflow.select_jobs_for_resume`); a Deep Agents node may later take over reasoning (matching, drafting). It receives the resume + job list in the user message, and has access to tools (search jobs, read resume, search Gmail, search LinkedIn). Deterministic actions (apply, send) are still executed by tool code, not by the model.
 
 ```python
 from deepagents import create_deep_agent
