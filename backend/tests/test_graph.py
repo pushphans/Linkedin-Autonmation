@@ -104,6 +104,10 @@ def test_graph_full_flow_applies_easy_apply_and_emails_others(tmp_path, monkeypa
     assert msg["to"] == "hr@beta.com"
     assert msg["status"] == "sent"
     assert sent and sent[0][0] == "hr@beta.com"
+    # Results are persisted to the DB.
+    assert len(db.list_jobs(conn)) == 2
+    assert len(db.list_applications(conn)) == 1
+    assert len(db.list_messages(conn)) == 1
     # Applied jobs are exported to the CSV.
     assert csv_path.exists()
     import csv as csv_mod

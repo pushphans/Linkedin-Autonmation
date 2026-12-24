@@ -4,7 +4,12 @@ from app.db import (
     get_active_resume,
     get_setting,
     init_db,
+    list_jobs,
     list_resumes,
+    save_application,
+    save_contact,
+    save_job,
+    save_message,
     save_resume,
     set_active_resume,
     set_setting,
@@ -65,3 +70,103 @@ def test_set_get_setting_roundtrip(tmp_path):
     assert get_setting(conn, "last_run_at") is None
     set_setting(conn, "last_run_at", "2026-01-01T00:00:00")
     assert get_setting(conn, "last_run_at") == "2026-01-01T00:00:00"
+
+
+def test_save_job_roundtrip(tmp_path):
+    conn = init_db(tmp_path / "app.db")
+    save_job(
+        conn,
+        {
+            "id": "j1",
+            "title": "Backend Dev",
+            "company": "Acme",
+            "url": "u1",
+            "source": "linkedin",
+            "location": "Remote",
+            "score": 0.9,
+            "match_reason": "python",
+            "discovered_at": None,
+        },
+    )
+    jobs = list_jobs(conn)
+    assert len(jobs) == 1
+    assert jobs[0]["title"] == "Backend Dev"
+    assert jobs[0]["url"] == "u1"
+
+
+def test_save_job_upserts_by_id(tmp_path):
+    conn = init_db(tmp_path / "app.db")
+    save_job(conn, {"id": "j1", "title": "Dev", "url": "u1"})
+    save_job(conn, {"id": "j1", "title": "Dev v2", "url": "u1"})
+    jobs = list_jobs(conn)
+    assert len(jobs) == 1
+    assert jobs[0]["title"] == "Dev v2"
+
+
+def test_save_application_roundtrip(tmp_path):
+    conn = init_db(tmp_path / "app.db")
+    save_application(
+        conn,
+        {
+            "id": "a1",
+            "job_id": "j1",
+            "resume_id": "r1",
+            "run_id": "run-1",
+            "status": "applied",
+            "applied_at": None,
+            "error_message": None,
+            "raw_payload": None,
+        },
+    )
+    from app.db import list_applications
+
+    apps = list_applications(conn)
+    assert len(apps) == 1
+    assert apps[0]["status"] == "applied"
+
+
+def test_save_contact_roundtrip(tmp_path):
+    conn = init_db(tmp_path / "app.db")
+    save_contact(
+        conn,
+        {
+            "id": "c1",
+            "name": "Bob",
+            "email": "b@acme.com",
+            "linkedin_url": "https://li/bob",
+            "company": "Acme",
+            "source": "gmail",
+            "found_at": None,
+        },
+    )
+    from app.db import list_contacts
+
+    contacts = list_contacts(conn)
+    assert len(contacts) == 1
+    assert contacts[0]["email"] == "b@acme.com"
+
+
+def test_save_message_roundtrip(tmp_path):
+    conn = init_db(tmp_path / "app.db")
+    save_message(
+        conn,
+        {
+            "id": "m1",
+            "contact_id": "c1",
+            "channel": "email",
+            "subject": "Hi",
+            "body": "Hello",
+            "status": "sent",
+            "sent_at": None,
+            "run_id": "run-1",
+            "error_message": None,
+            "to": "b@acme.com",
+            "attachments": ["r.pdf"],
+        },
+    )
+    from app.db import list_messages
+
+    messages = list_messages(conn)
+    assert len(messages) == 1
+    assert messages[0]["subject"] == "Hi"
+    assert messages[0]["channel"] == "email"

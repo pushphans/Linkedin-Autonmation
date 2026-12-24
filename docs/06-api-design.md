@@ -7,7 +7,7 @@ apikey: <SUPABASE_ANON_KEY>
 Authorization: Bearer <SUPABASE_ANON_KEY>
 ```
 
-CORS allows the Netlify origin (set `allow_origins` to the Netlify URL).
+CORS allows the Netlify origin (env `ALLOWED_ORIGINS`, comma-separated; defaults to `*` for local dev).
 
 ## Endpoints
 

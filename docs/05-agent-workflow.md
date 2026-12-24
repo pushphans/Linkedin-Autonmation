@@ -60,7 +60,7 @@ class PipelineState(TypedDict, total=False):
 | `reason` | Match jobs to the resume (keyword overlap between job text and resume content); select matching jobs. | Writes `state.matches`, `state.selected_jobs`. |
 | `apply_jobs` | For each selected job that is an Easy Apply: call the `apply_job_on_linkedin` tool; each successful call records an application with status `applied`. | Fills `state.applications`. |
 | `outreach` | For each selected job that is not an Easy Apply: find the company HR contact (from outreach contacts) and draft a cold email with the resume attached; send via `send_email_via_gmail` if available (status `sent`), otherwise `draft`. | Fills `state.messages`, `state.contacts`. |
-| `persist` | Upsert jobs, applications, contacts, messages to Supabase; write `activity_logs`; export applied jobs to CSV when `APPLY_EXPORT_CSV` is set. | DB writes; CSV export. |
+| `persist` | Upsert jobs, applications, contacts, messages to the DB; write `activity_logs`; store the run summary (run status); export applied jobs to CSV when `APPLY_EXPORT_CSV` is set. | DB writes; CSV export. |
 
 ## Deep Agents node (`reason`)
 

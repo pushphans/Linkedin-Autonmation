@@ -204,3 +204,76 @@ def list_messages(conn):
 
 def list_activity(conn):
     return [dict(row) for row in conn.execute("SELECT * FROM activity_logs").fetchall()]
+
+
+def save_job(conn, job):
+    conn.execute(
+        "INSERT OR REPLACE INTO jobs (id, title, company, url, source, location, score, match_reason, discovered_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            job.get("id"),
+            job.get("title"),
+            job.get("company"),
+            job.get("url"),
+            job.get("source"),
+            job.get("location"),
+            job.get("score"),
+            job.get("match_reason"),
+            job.get("discovered_at"),
+        ),
+    )
+    conn.commit()
+
+
+def save_application(conn, application):
+    conn.execute(
+        "INSERT OR REPLACE INTO applications (id, job_id, resume_id, run_id, status, applied_at, error_message, raw_payload) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            application.get("id"),
+            application.get("job_id"),
+            application.get("resume_id"),
+            application.get("run_id"),
+            application.get("status"),
+            application.get("applied_at"),
+            application.get("error_message"),
+            json.dumps(application.get("raw_payload")) if application.get("raw_payload") is not None else None,
+        ),
+    )
+    conn.commit()
+
+
+def save_contact(conn, contact):
+    conn.execute(
+        "INSERT OR REPLACE INTO outreach_contacts (id, name, email, linkedin_url, company, source, found_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            contact.get("id"),
+            contact.get("name"),
+            contact.get("email"),
+            contact.get("linkedin_url"),
+            contact.get("company"),
+            contact.get("source"),
+            contact.get("found_at"),
+        ),
+    )
+    conn.commit()
+
+
+def save_message(conn, message):
+    conn.execute(
+        "INSERT OR REPLACE INTO outreach_messages (id, contact_id, channel, subject, body, status, sent_at, run_id, error_message) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            message.get("id"),
+            message.get("contact_id"),
+            message.get("channel"),
+            message.get("subject"),
+            message.get("body"),
+            message.get("status"),
+            message.get("sent_at"),
+            message.get("run_id"),
+            message.get("error_message"),
+        ),
+    )
+    conn.commit()
