@@ -12,8 +12,8 @@ services:
     name: linkedin-api
     runtime: python
     plan: free
-    buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    buildCommand: pip install -r backend/requirements.txt
+    startCommand: PYTHONPATH=backend uvicorn app.main:app --host 0.0.0.0 --port $PORT
     envVars:
       - key: SUPABASE_URL
         sync: false
@@ -34,7 +34,7 @@ services:
     name: linkedin-cron
     runtime: python
     schedule: "0 8 * * *"   # daily at 08:00 UTC
-    command: python -m app.scheduler
+    command: PYTHONPATH=backend python -m app.scheduler
     envVars:
       - key: SUPABASE_URL
         sync: false
@@ -52,7 +52,7 @@ services:
         sync: false
 ```
 
-- The cron job runs `python -m app.scheduler`, which triggers the workflow with `trigger="schedule"`. Implemented in `backend/app/scheduler.py` (`run_once()`); the concurrency guard skips a run if the last run started less than 60 minutes ago (tracked via the `last_run_at` setting).
+- The cron job runs `PYTHONPATH=backend python -m app.scheduler`, which triggers the workflow with `trigger="schedule"`. Implemented in `backend/app/scheduler.py` (`run_once()`); the concurrency guard skips a run if the last run started less than 60 minutes ago (tracked via the `last_run_at` setting).
 - The web service exposes the API used by the Netlify UI.
 
 ## Schedule
