@@ -70,5 +70,12 @@ describe("Dashboard", () => {
         trigger: "manual",
       });
     });
+    // Counts are refreshed after the run.
+    await waitFor(() => {
+      const jobCalls = fetchMock.mock.calls.filter((call) =>
+        String(call[0]).includes("/api/jobs")
+      );
+      expect(jobCalls.length).toBeGreaterThanOrEqual(2);
+    });
   });
 });

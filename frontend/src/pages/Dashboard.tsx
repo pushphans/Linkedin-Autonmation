@@ -8,15 +8,20 @@ export default function Dashboard() {
   const [applications, setApplications] = useState<ApplicationRecord[]>([]);
   const [messages, setMessages] = useState<MessageRecord[]>([]);
 
-  useEffect(() => {
+  const refresh = () => {
     api.listResumes().then(setResumes).catch(() => {});
     api.listJobs().then(setJobs).catch(() => {});
     api.listApplications().then(setApplications).catch(() => {});
     api.listMessages().then(setMessages).catch(() => {});
+  };
+
+  useEffect(() => {
+    refresh();
   }, []);
 
   const runNow = async () => {
     await api.triggerRun("manual");
+    refresh();
   };
 
   return (

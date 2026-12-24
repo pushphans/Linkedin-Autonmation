@@ -19,6 +19,7 @@ export default function JobsPage() {
             <span>{j.company}</span>
             <span>{j.location}</span>
             <span>{`score: ${j.score}`}</span>
+            <span>{j.match_reason}</span>
           </li>
         ))}
       </ul>

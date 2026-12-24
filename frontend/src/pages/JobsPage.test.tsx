@@ -28,5 +28,6 @@ describe("JobsPage", () => {
     expect(screen.getByText("Acme")).toBeTruthy();
     expect(screen.getByText("Remote")).toBeTruthy();
     expect(screen.getByText("score: 0.9")).toBeTruthy();
+    expect(screen.getByText("python")).toBeTruthy();
   });
 });
