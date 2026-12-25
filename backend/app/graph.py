@@ -1,35 +1,38 @@
-"""LangGraph workflow assembly (ingest -> discover_jobs -> reason -> apply_jobs/outreach -> persist)."""
+"""LangGraph workflow assembly (docs/02-architecture.md, docs/05).
 
-from langgraph.graph import StateGraph, START, END
+START → ingest → workflow_a → workflow_b → match_and_draft → policy_gate → actions → records → END
 
-from app.nodes.apply_jobs import apply_jobs
-from app.nodes.discover_jobs import discover_jobs
+Workflows A and B run independently and each catches its own integration errors,
+so a failure in one source does not stop the other.
+"""
+
+from langgraph.graph import END, START, StateGraph
+
+from app.nodes.actions import actions
 from app.nodes.ingest import ingest
-from app.nodes.outreach import outreach
-from app.nodes.persist import persist
-from app.nodes.reason import reason
+from app.nodes.match_and_draft import match_and_draft
+from app.nodes.policy_gate import policy_gate
+from app.nodes.records import records
+from app.nodes.workflow_a import workflow_a
+from app.nodes.workflow_b import workflow_b
 from app.state import PipelineState
-
-
-def route_ingest(state):
-    if state.get("error"):
-        return "end"
-    return "discover_jobs"
-
 
 builder = StateGraph(PipelineState)
 builder.add_node("ingest", ingest)
-builder.add_node("discover_jobs", discover_jobs)
-builder.add_node("reason", reason)
-builder.add_node("apply_jobs", apply_jobs)
-builder.add_node("outreach", outreach)
-builder.add_node("persist", persist)
+builder.add_node("workflow_a", workflow_a)
+builder.add_node("workflow_b", workflow_b)
+builder.add_node("match_and_draft", match_and_draft)
+builder.add_node("policy_gate", policy_gate)
+builder.add_node("actions", actions)
+builder.add_node("records", records)
+
 builder.add_edge(START, "ingest")
-builder.add_conditional_edges("ingest", route_ingest, {"end": END, "discover_jobs": "discover_jobs"})
-builder.add_edge("discover_jobs", "reason")
-builder.add_edge("reason", "apply_jobs")
-builder.add_edge("reason", "outreach")
-builder.add_edge("apply_jobs", "persist")
-builder.add_edge("outreach", "persist")
-builder.add_edge("persist", END)
+builder.add_edge("ingest", "workflow_a")
+builder.add_edge("workflow_a", "workflow_b")
+builder.add_edge("workflow_b", "match_and_draft")
+builder.add_edge("match_and_draft", "policy_gate")
+builder.add_edge("policy_gate", "actions")
+builder.add_edge("actions", "records")
+builder.add_edge("records", END)
+
 graph = builder.compile()

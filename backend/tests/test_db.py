@@ -1,172 +1,101 @@
-"""Tests for the local SQLite database layer (Supabase ka fallback)."""
+"""Tests for the new data layer (PRD schema: companies/jobs/contacts/applications/outreach/runs/suppression)."""
 
-from app.db import (
-    get_active_resume,
-    get_setting,
-    init_db,
-    list_jobs,
-    list_resumes,
-    save_application,
-    save_contact,
-    save_job,
-    save_message,
-    save_resume,
-    set_active_resume,
-    set_setting,
-)
-from app.resumes import create_resume_record
+import pytest
 
-TABLES = {
-    "resumes",
-    "jobs",
-    "applications",
-    "outreach_contacts",
-    "outreach_messages",
-    "activity_logs",
-    "settings",
-}
+from app import db
 
 
-def test_init_db_creates_all_tables(tmp_path):
-    conn = init_db(tmp_path / "app.db")
-    names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert names == TABLES
+@pytest.fixture
+def conn(tmp_path):
+    return db.init_db(tmp_path / "app.db")
 
 
-def test_save_resume_persists_record(tmp_path):
-    conn = init_db(tmp_path / "app.db")
-    record = create_resume_record(file_name="resume.pdf", content="Senior Python dev")
-    saved = save_resume(conn, record)
-    assert saved["id"]
-    listed = list_resumes(conn)
-    assert len(listed) == 1
-    assert listed[0]["file_name"] == "resume.pdf"
-    assert listed[0]["content"] == "Senior Python dev"
+def test_schema_creates_all_tables(conn):
+    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {
+        "companies", "jobs", "contacts", "applications", "outreach", "runs", "suppression", "settings",
+    } <= names
 
 
-def test_set_active_resume_marks_only_target_active(tmp_path):
-    conn = init_db(tmp_path / "app.db")
-    saved1 = save_resume(conn, create_resume_record(file_name="a.pdf"))
-    saved2 = save_resume(conn, create_resume_record(file_name="b.pdf"))
-    set_active_resume(conn, saved1["id"])
-    listed = list_resumes(conn)
-    by_id = {row["id"]: row["is_active"] for row in listed}
-    assert by_id[saved1["id"]] is True
-    assert by_id[saved2["id"]] is False
+def test_upsert_company_dedupes_by_domain(conn):
+    c1 = db.upsert_company(conn, "acme.com", name="Acme")
+    c2 = db.upsert_company(conn, "acme.com", name="Acme Inc")
+    assert c1["id"] == c2["id"]
+    assert c2["name"] == "Acme Inc"
+    assert len(db.list_companies(conn)) == 1
 
 
-def test_get_active_resume_returns_active_record(tmp_path):
-    conn = init_db(tmp_path / "app.db")
-    saved1 = save_resume(conn, create_resume_record(file_name="a.pdf"))
-    set_active_resume(conn, saved1["id"])
-    active = get_active_resume(conn)
-    assert active is not None
-    assert active["id"] == saved1["id"]
-    assert active["is_active"] is True
+def test_upsert_job_dedupes_by_source_external_id(conn):
+    j1 = db.upsert_job(conn, "linkedin_alert", "123", title="Dev")
+    j2 = db.upsert_job(conn, "linkedin_alert", "123", title="Dev v2")
+    assert j1["id"] == j2["id"]
+    assert j2["title"] == "Dev v2"
+    # same external_id but different source is a different job
+    db.upsert_job(conn, "apollo", "123", title="Dev")
+    assert len(db.list_jobs(conn)) == 2
 
 
-def test_set_get_setting_roundtrip(tmp_path):
-    conn = init_db(tmp_path / "app.db")
-    assert get_setting(conn, "last_run_at") is None
-    set_setting(conn, "last_run_at", "2026-01-01T00:00:00")
-    assert get_setting(conn, "last_run_at") == "2026-01-01T00:00:00"
+def test_application_unique_per_job(conn):
+    job = db.upsert_job(conn, "linkedin_alert", "1", title="Dev")
+    a1 = db.create_application(conn, job["id"], status="prepared")
+    a2 = db.create_application(conn, job["id"], status="prepared")
+    assert a1["id"] == a2["id"]
+    assert len(db.list_applications(conn)) == 1
 
 
-def test_save_job_roundtrip(tmp_path):
-    conn = init_db(tmp_path / "app.db")
-    save_job(
-        conn,
-        {
-            "id": "j1",
-            "title": "Backend Dev",
-            "company": "Acme",
-            "url": "u1",
-            "source": "linkedin",
-            "location": "Remote",
-            "score": 0.9,
-            "match_reason": "python",
-            "discovered_at": None,
-        },
-    )
-    jobs = list_jobs(conn)
-    assert len(jobs) == 1
-    assert jobs[0]["title"] == "Backend Dev"
-    assert jobs[0]["url"] == "u1"
+def test_outreach_unique_per_contact_channel_step(conn):
+    contact = db.upsert_contact(conn, "hr@acme.com", name="HR")
+    o1 = db.create_outreach(conn, contact["id"], "email", 1, subject="Hi")
+    o2 = db.create_outreach(conn, contact["id"], "email", 1, subject="Hi")
+    assert o1["id"] == o2["id"]
+    # a follow-up (step 2) is a distinct row
+    o3 = db.create_outreach(conn, contact["id"], "email", 2, subject="Following up")
+    assert o3["id"] != o1["id"]
 
 
-def test_save_job_upserts_by_id(tmp_path):
-    conn = init_db(tmp_path / "app.db")
-    save_job(conn, {"id": "j1", "title": "Dev", "url": "u1"})
-    save_job(conn, {"id": "j1", "title": "Dev v2", "url": "u1"})
-    jobs = list_jobs(conn)
-    assert len(jobs) == 1
-    assert jobs[0]["title"] == "Dev v2"
+def test_run_lifecycle_and_active_lock(conn):
+    run = db.create_run(conn, "run-1")
+    assert run["status"] == "running"
+    assert db.has_active_run(conn) is True
+    db.finish_run(conn, "run-1", "completed", found=3, applied=1, emailed=2, errors=[])
+    assert db.has_active_run(conn) is False
+    got = db.get_run(conn, "run-1")
+    assert got["status"] == "completed"
+    assert got["found"] == 3
+    assert got["errors"] == []
 
 
-def test_save_application_roundtrip(tmp_path):
-    conn = init_db(tmp_path / "app.db")
-    save_application(
-        conn,
-        {
-            "id": "a1",
-            "job_id": "j1",
-            "resume_id": "r1",
-            "run_id": "run-1",
-            "status": "applied",
-            "applied_at": None,
-            "error_message": None,
-            "raw_payload": None,
-        },
-    )
-    from app.db import list_applications
-
-    apps = list_applications(conn)
-    assert len(apps) == 1
-    assert apps[0]["status"] == "applied"
+def test_suppression_by_email_and_domain(conn):
+    db.add_suppression(conn, email="bad@acme.com", reason="bounce")
+    db.add_suppression(conn, domain="spam.com", reason="optout")
+    assert db.is_suppressed(conn, email="bad@acme.com") is True
+    assert db.is_suppressed(conn, domain="spam.com") is True
+    assert db.is_suppressed(conn, email="ok@good.com", domain="good.com") is False
 
 
-def test_save_contact_roundtrip(tmp_path):
-    conn = init_db(tmp_path / "app.db")
-    save_contact(
-        conn,
-        {
-            "id": "c1",
-            "name": "Bob",
-            "email": "b@acme.com",
-            "linkedin_url": "https://li/bob",
-            "company": "Acme",
-            "source": "gmail",
-            "found_at": None,
-        },
-    )
-    from app.db import list_contacts
-
-    contacts = list_contacts(conn)
-    assert len(contacts) == 1
-    assert contacts[0]["email"] == "b@acme.com"
+def test_kill_switch_roundtrip(conn):
+    assert db.get_kill_switch(conn) is False
+    db.set_kill_switch(conn, True)
+    assert db.get_kill_switch(conn) is True
+    db.set_kill_switch(conn, False)
+    assert db.get_kill_switch(conn) is False
 
 
-def test_save_message_roundtrip(tmp_path):
-    conn = init_db(tmp_path / "app.db")
-    save_message(
-        conn,
-        {
-            "id": "m1",
-            "contact_id": "c1",
-            "channel": "email",
-            "subject": "Hi",
-            "body": "Hello",
-            "status": "sent",
-            "sent_at": None,
-            "run_id": "run-1",
-            "error_message": None,
-            "to": "b@acme.com",
-            "attachments": ["r.pdf"],
-        },
-    )
-    from app.db import list_messages
+def test_caps_counting(conn):
+    job = db.upsert_job(conn, "linkedin_alert", "1", title="Dev")
+    db.create_application(conn, job["id"], status="applied", applied_at=db._now())
+    assert db.count_applications_since(conn, "2000-01-01T00:00:00") == 1
 
-    messages = list_messages(conn)
-    assert len(messages) == 1
-    assert messages[0]["subject"] == "Hi"
-    assert messages[0]["channel"] == "email"
+    contact = db.upsert_contact(conn, "hr@acme.com")
+    db.create_outreach(conn, contact["id"], "email", 1, status="sent", sent_at=db._now())
+    assert db.count_outreach_sent_since(conn, "2000-01-01T00:00:00") == 1
+
+    db.create_outreach(conn, contact["id"], "email", 2, status="sent", sent_at=db._now())
+    assert db.count_followups_for_contact(conn, contact["id"]) == 1
+
+
+def test_enrichment_today_counter(conn):
+    contact = db.upsert_contact(conn, "hr@acme.com")
+    assert db.count_enrichment_today(conn) == 0
+    db.mark_contact_enriched(conn, contact["id"])
+    assert db.count_enrichment_today(conn) == 1

@@ -1,119 +1,97 @@
-"""Tests for the LangGraph workflow
-(ingest -> discover_jobs -> reason -> apply_jobs/outreach -> persist)."""
+"""Tests for the LangGraph run: dry run, failure isolation, profile ingest."""
 
-from app import db as db
+import json
+
+import pytest
+
+from app import db
 from app.graph import graph
-from app.resumes import create_resume_record
 
 
-JOBS = [
-    {"id": "j1", "title": "Python Developer", "company": "Acme", "url": "u1", "easy_apply": True},
-    {"id": "j2", "title": "Senior DevOps Engineer", "company": "Beta", "url": "u2"},
-]
+@pytest.fixture
+def conn(tmp_path, monkeypatch):
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "app.db"))
+    monkeypatch.setenv("DRY_RUN", "true")
+    # ensure no external creds leak in
+    for var in ("GMAIL_ADDRESS", "GMAIL_APP_PASSWORD", "APOLLO_API_KEY",
+                "GOOGLE_SHEET_ID", "GOOGLE_SERVICE_ACCOUNT_JSON", "LINKEDIN_STORAGE_STATE"):
+        monkeypatch.delenv(var, raising=False)
+    return db.init_db(tmp_path / "app.db")
 
 
-def test_graph_without_active_resume_records_error(tmp_path, monkeypatch):
-    monkeypatch.setenv("DB_PATH", str(tmp_path / "test.db"))
-    result = graph.invoke({"trigger": "manual"})
-    assert result.get("error") is not None
+def _seed_matching_job(conn, apply_type="external"):
+    company = db.upsert_company(conn, "acme.com", name="Acme")
+    db.upsert_contact(conn, "hr@acme.com", company_id=company["id"], name="HR")
+    return db.upsert_job(
+        conn,
+        "linkedin_alert",
+        "job-1",
+        title="Backend Engineer",
+        location="Remote",
+        description="Python FastAPI PostgreSQL",
+        apply_type=apply_type,
+        company_id=company["id"],
+    )
 
 
-def test_graph_with_unverifiable_resume_records_error(tmp_path, monkeypatch):
-    monkeypatch.setenv("DB_PATH", str(tmp_path / "test.db"))
-    conn = db.get_connection()
-    saved = db.save_resume(conn, create_resume_record(file_name="r.pdf"))
-    db.set_active_resume(conn, saved["id"])
-    result = graph.invoke({"trigger": "manual"})
-    assert result.get("error") is not None
+def _write_profile(tmp_path):
+    profile = {
+        "skills": ["python", "fastapi", "postgres"],
+        "target_titles": ["Backend Engineer"],
+        "locations": ["remote"],
+        "contact": {"email": "jane@example.com"},
+    }
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(profile), encoding="utf-8")
+    return path
 
 
-def test_graph_with_active_resume_loads_resume(tmp_path, monkeypatch):
-    monkeypatch.setenv("DB_PATH", str(tmp_path / "test.db"))
-    conn = db.get_connection()
-    saved = db.save_resume(conn, create_resume_record(file_name="r.pdf", content="Python dev"))
-    db.set_active_resume(conn, saved["id"])
-    result = graph.invoke({"trigger": "manual"})
-    assert result["resume"] is not None
-    assert result["config"]["max_applies_per_day"] == 5
+def test_dry_run_completes_and_submits_nothing(conn, tmp_path, monkeypatch):
+    monkeypatch.setenv("RESUME_PROFILE", str(_write_profile(tmp_path)))
+    _seed_matching_job(conn)
+    db.create_run(conn, "run-1")
+
+    result = graph.invoke({"run_id": "run-1", "trigger": "manual"})
+
+    run = db.get_run(conn, "run-1")
+    assert run["status"] == "completed"
+    # nothing applied or sent in dry run
+    assert all(a["status"] != "applied" for a in db.list_applications(conn))
+    assert all(o["status"] != "sent" for o in db.list_outreach(conn))
+    # the apply action was logged as a dry run
+    assert any("dry run: would apply" in line for line in result["logs"])
 
 
-def test_graph_run_with_active_resume_has_empty_pipeline_stages(tmp_path, monkeypatch):
-    monkeypatch.setenv("DB_PATH", str(tmp_path / "test.db"))
-    conn = db.get_connection()
-    saved = db.save_resume(conn, create_resume_record(file_name="r.pdf", content="Python dev"))
-    db.set_active_resume(conn, saved["id"])
-    result = graph.invoke({"trigger": "manual"})
-    assert result["jobs"] == []
-    assert result["selected_jobs"] == []
-    assert result["applications"] == []
-    assert result["contacts"] == []
-    assert result["messages"] == []
+def test_failure_in_one_source_does_not_stop_the_other(conn, tmp_path, monkeypatch):
+    monkeypatch.setenv("RESUME_PROFILE", str(_write_profile(tmp_path)))
+    _seed_matching_job(conn)
+    db.create_run(conn, "run-2")
+
+    graph.invoke({"run_id": "run-2", "trigger": "manual"})
+
+    run = db.get_run(conn, "run-2")
+    # both workflows report their unconfigured integration, yet the run completes
+    assert run["status"] == "completed"
+    error_text = " ".join(run["errors"])
+    assert "workflow_a" in error_text
+    assert "workflow_b" in error_text
 
 
-def test_graph_full_flow_applies_easy_apply_and_emails_others(tmp_path, monkeypatch):
-    monkeypatch.setenv("DB_PATH", str(tmp_path / "test.db"))
-    csv_path = tmp_path / "applied.csv"
-    monkeypatch.setenv("APPLY_EXPORT_CSV", str(csv_path))
-    conn = db.get_connection()
-    saved = db.save_resume(conn, create_resume_record(file_name="r.pdf", content="Python developer"))
-    db.set_active_resume(conn, saved["id"])
-    db.set_config(conn, "keywords", ["python"])
+def test_missing_profile_is_recorded(conn, monkeypatch):
+    monkeypatch.setenv("RESUME_PROFILE", "backend/data/does-not-exist.json")
+    _seed_matching_job(conn)
+    db.create_run(conn, "run-3")
+    graph.invoke({"run_id": "run-3", "trigger": "manual"})
+    run = db.get_run(conn, "run-3")
+    assert any("no resume profile" in e for e in run["errors"])
 
-    def fake_search_jobs(query, location=""):
-        return JOBS
 
-    monkeypatch.setattr("app.nodes.discover_jobs.search_jobs", fake_search_jobs)
-
-    applied = []
-
-    def fake_apply(job, resume):
-        applied.append(job)
-        return {"ok": True}
-
-    monkeypatch.setattr("app.tools.apply_job_on_linkedin", fake_apply)
-
-    sent = []
-
-    def fake_send(to, subject, body):
-        sent.append((to, subject, body))
-        return {"ok": True}
-
-    monkeypatch.setattr("app.tools.send_email_via_gmail", fake_send)
-
-    def fake_find_hr_contact(company, contacts):
-        if company == "Beta":
-            return {"id": "c1", "name": "HR Beta", "email": "hr@beta.com", "company": "Beta"}
-        return None
-
-    monkeypatch.setattr("app.nodes.outreach.find_hr_contact", fake_find_hr_contact)
-
-    result = graph.invoke({"trigger": "manual", "run_id": "run-1"})
-
-    # Both jobs match the resume (keyword "python" is in the resume content).
-    assert [j["id"] for j in result["selected_jobs"]] == ["j1", "j2"]
-    # Easy Apply job is applied.
-    assert len(result["applications"]) == 1
-    app = result["applications"][0]
-    assert app["job_id"] == "j1"
-    assert app["status"] == "applied"
-    assert [j["id"] for j in applied] == ["j1"]
-    # Non-Easy-Apply job gets a cold email to the HR contact.
-    assert len(result["messages"]) == 1
-    msg = result["messages"][0]
-    assert msg["channel"] == "email"
-    assert msg["to"] == "hr@beta.com"
-    assert msg["status"] == "sent"
-    assert sent and sent[0][0] == "hr@beta.com"
-    # Results are persisted to the DB.
-    assert len(db.list_jobs(conn)) == 2
-    assert len(db.list_applications(conn)) == 1
-    assert len(db.list_messages(conn)) == 1
-    # Applied jobs are exported to the CSV.
-    assert csv_path.exists()
-    import csv as csv_mod
-
-    with open(csv_path, newline="") as f:
-        rows = list(csv_mod.DictReader(f))
-    assert len(rows) == 1
-    assert rows[0]["job_id"] == "j1"
-    assert rows[0]["status"] == "applied"
+def test_unapproved_outreach_is_held(conn, tmp_path, monkeypatch):
+    monkeypatch.setenv("RESUME_PROFILE", str(_write_profile(tmp_path)))
+    _seed_matching_job(conn, apply_type="external")
+    db.create_run(conn, "run-4")
+    result = graph.invoke({"run_id": "run-4", "trigger": "manual"})
+    # outreach draft exists but is held for approval, never sent
+    outreach = db.list_outreach(conn)
+    assert outreach and all(o["status"] != "sent" for o in outreach)
+    assert any("awaiting approval" in line for line in result["logs"])
