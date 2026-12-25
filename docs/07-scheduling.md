@@ -1,77 +1,38 @@
-# 07 — Scheduling (Render cron)
+# 07 — Scheduling
 
-The whole pipeline runs automatically on a schedule via a **Render cron job**. A manual trigger is also available (API/UI).
+Cron hits `POST /runs` every 2 hours. The script holds the API call.
 
-## render.yaml (Render Blueprint)
+## Crontab entry
 
-Place `render.yaml` at the repo root (backend service + cron service share the same env vars):
-
-```yaml
-services:
-  - type: web
-    name: linkedin-api
-    runtime: python
-    plan: free
-    buildCommand: pip install -r backend/requirements.txt
-    startCommand: PYTHONPATH=backend uvicorn app.main:app --host 0.0.0.0 --port $PORT
-    envVars:
-      - key: SUPABASE_URL
-        sync: false
-      - key: SUPABASE_ANON_KEY
-        sync: false
-      - key: SUPABASE_SERVICE_ROLE_KEY
-        sync: false
-      - key: OPENAI_API_KEY
-        sync: false
-      - key: GOOGLE_CLIENT_ID
-        sync: false
-      - key: GOOGLE_CLIENT_SECRET
-        sync: false
-      - key: LINKEDIN_STORAGE_STATE
-        sync: false
-
-  - type: cron
-    name: linkedin-cron
-    runtime: python
-    schedule: "0 8 * * *"   # daily at 08:00 UTC
-    command: PYTHONPATH=backend python -m app.scheduler
-    envVars:
-      - key: SUPABASE_URL
-        sync: false
-      - key: SUPABASE_ANON_KEY
-        sync: false
-      - key: SUPABASE_SERVICE_ROLE_KEY
-        sync: false
-      - key: OPENAI_API_KEY
-        sync: false
-      - key: GOOGLE_CLIENT_ID
-        sync: false
-      - key: GOOGLE_CLIENT_SECRET
-        sync: false
-      - key: LINKEDIN_STORAGE_STATE
-        sync: false
+```
+0 */2 * * * /path/to/trigger_run.sh
 ```
 
-- The cron job runs `PYTHONPATH=backend python -m app.scheduler`, which triggers the workflow with `trigger="schedule"`. Implemented in `backend/app/scheduler.py` (`run_once()`); the concurrency guard skips a run if the last run started less than 60 minutes ago (tracked via the `last_run_at` setting).
-- The web service exposes the API used by the Netlify UI.
+## trigger_run.sh
 
-## Schedule
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+curl -fsS -X POST "${APP_URL:-http://localhost:8000}/runs" \
+  -H "X-API-Key: ${RUNS_API_KEY}"
+```
 
-- Default: daily at 08:00 UTC (change `schedule` in `render.yaml`).
-- The pipeline is idempotent (see below), so extra runs are safe.
-- Manual run: `POST /api/run` with `{"trigger": "manual"}` (from UI or curl).
+## Single-run guarantee
 
-## Idempotency (no duplicate applies)
+- `POST /runs` takes a **PostgreSQL advisory lock** (`pg_try_advisory_lock`).
+- If the lock is already held (a run is active), the request returns `409` and no
+  second run starts.
+- The lock is released when the run finishes, so the next 2-hour tick proceeds.
 
-1. **Run identity**: each run gets a `run_id`; the LangGraph thread_id = `run_id`, so a re-run resumes/reuses the same run instead of duplicating work.
-2. **Job dedupe**: a job is skipped if an `applications` row exists for the same job (status `already_applied` or `applied`) with the same active resume. Skipped jobs get status `already_applied` (or `skipped` if below threshold/cap).
-3. **Contact/message dedupe**: outreach messages are deduped by (contact, channel, message hash) — same message is not sent twice.
-4. **Checkpointing**: LangGraph checkpoints (MemorySaver in dev; Postgres/Supabase checkpointer in prod) preserve state across restarts; the scheduled run picks up where it left off.
+## Run while the machine is on
 
-## Concurrency guard
+Cron runs only while your machine is on. Missed ticks are simply skipped; the
+pipeline is idempotent (dedupe by `source + external ID`, `contact + channel +
+sequence step`), so extra or missed runs are safe.
 
-Before starting a scheduled run, check the last run timestamp (e.g. `settings` key `last_run_at`). If a run started less than N minutes ago, skip the new one (avoid overlapping Playwright browser sessions and Gmail sends).
+## Idempotency
 
-## Timezone
-
-Render cron uses UTC. Choose a time that suits you; the UI can show run times in your local timezone.
+- `jobs` unique on `source + external ID` → re-running does not duplicate jobs.
+- `outreach` unique on `contact + channel + sequence step` → no duplicate sends.
+- `applications` unique on `job` → no duplicate apply rows.
+- Suppression list → opted-out/bounced contacts are never re-contacted.

@@ -1,70 +1,55 @@
 # 02 — Architecture
 
-## Component overview
-
-| Component | Host / Repo | Role |
-|---|---|---|
-| Netlify | Netlify | Static frontend (UI): Dashboard, Resume, Jobs, Applications, Cold Email (outreach), Activity Log. |
-| Render (FastAPI) | Render | Backend API (uvicorn) + scheduled run (cron). LangGraph orchestrator lives here. |
-| Supabase | Supabase | PostgreSQL database + storage. Persists resumes, jobs, applications, contacts, messages, logs, settings. |
-| Playwright (Python) | Render container | Browser automation: LinkedIn login/session, job search, apply buttons, LinkedIn DMs. |
-| LangChain / LangGraph / Deep Agents | Python packages | Orchestration (LangGraph) and reasoning (Deep Agents node: resume↔job matching, outreach message drafting). |
-| Gmail API | Google Cloud | Cold email sending (from your Gmail) and searching your mailbox for recruiter emails. |
-| LLM provider | env var | Model for the Deep Agents node (OpenAI / Google Gemini / Anthropic). |
-
-## High-level diagram
+Every action passes a **policy gate** before it leaves the system.
 
 ```
-+---------------------------+     HTTP      +---------------------------+
-| Netlify UI (static site) | <------------> | Render FastAPI backend    |
-| - Dashboard               |   JSON/JSON    | - REST API                |
-| - Resume upload           |                | - LangGraph workflow      |
-| - Jobs / Applications     |                | - Tools (Playwright,      |
-| - Cold Email / Activity   |                |   Gmail API, Supabase)    |
-+---------------------------+                +------------+--------------+
-                                                        |
-                                     SQL (Postgres)    v
-                                             +---------------------------+
-                                             | Supabase                  |
-                                             | - resumes                |
-                                             | - jobs                   |
-                                             | - applications           |
-                                             | - outreach_contacts      |
-                                             | - outreach_messages      |
-                                             | - activity_logs          |
-                                             | - settings               |
-                                             +------------+--------------+
-                                                        |
-                                     Playwright (browser) + Gmail API
-                                                        v
-                                             LinkedIn (login via saved session)
-                                             Gmail (send/search email)
+Cron (every 2h) ──POST /runs──▶ FastAPI + LangGraph run (one at a time, advisory lock)
+                                      │
+                 ┌────────────────────┴────────────────────┐
+                 ▼                                          ▼
+        Workflow A: LinkedIn                     Workflow B: startups
+        (job-alert emails → apply queue)         (Apollo or pasted domains)
+                 │                                          │
+                 └────────────────────┬─────────────────────┘
+                                      ▼
+                              Match and draft
+                       (score against resume, write messages)
+                                      │
+                                      ▼
+                              Policy gate
+              (dry run, caps, duplicates, approval, kill switch)
+                       │                      │
+                       ▼                      ▼
+                   Actions                 Records
+              (Gmail send, review      (PostgreSQL, mirrored
+               queue, LinkedIn assist)   to Google Sheet)
 ```
 
-## Request flow (scheduled run)
+## Components
 
-```
-Render cron (daily, e.g. 08:00 UTC)
-  -> POST /api/run { "trigger": "schedule" }
-  -> FastAPI starts LangGraph run (thread_id = run_id)
-     -> ingest      : load settings + active resume from Supabase
-     -> discover_jobs : search_jobs tool (Playwright LinkedIn search)
-     -> reason      : Deep Agents node matches jobs vs resume, picks top jobs,
-                      finds recruiter contacts, drafts outreach messages
-     -> apply_jobs  : for selected jobs, apply_job_on_linkedin tool (Playwright)
-     -> outreach    : for contacts, find email/profile (Gmail search / LinkedIn
-                      search), send email via Gmail API or DM via LinkedIn
-     -> persist     : upsert jobs, applications, contacts, messages, activity logs
-  -> run recorded in Supabase; results visible in Netlify UI
-```
+- **Cron:** every 2 hours, `POST /runs` with an API key (`trigger_run.sh`).
+- **FastAPI + LangGraph:** one run at a time; state in PostgreSQL; a second
+  `POST /runs` during a run returns `409` (PostgreSQL advisory lock).
+- **Workflow A (LinkedIn):** parse job-alert emails from Gmail → extract
+  title/company/location/link → dedupe → keyword filter → LLM score 0–100 →
+  apply queue (assist) or Easy Apply (auto, opt-in).
+- **Workflow B (startups):** Apollo Company Search (or pasted domains) → dedupe
+  by domain → careers-page check → People Search → enrich one person → draft.
+- **Match and draft:** LLM builds a structured resume profile, scores each job,
+  writes cover notes / outreach drafts.
+- **Policy gate:** dry run, caps, duplicates, approval, kill switch — every
+  outgoing action passes here.
+- **Actions:** Gmail send, review queue, LinkedIn assist/auto.
+- **Records:** PostgreSQL is the source of truth; the Sheet is a mirror you can
+  act on.
 
-Manual trigger: same endpoint with `{"trigger": "manual"}`, or a button in the UI.
+## Where it runs
 
-## Key design decisions
+Your own machine first. Cron runs only while that machine is on. No Render,
+no Netlify in v1 (see [12-deployment-guide.md](12-deployment-guide.md)).
 
-- **LangGraph** owns sequencing (ingest → search → reason → apply/outreach → persist).
-- **Deep Agents** (`create_deep_agent`) is used for the autonomous reasoning step (`reason`): it can call tools (search jobs, read resume, search Gmail, search LinkedIn) and decides matches/outreach drafts.
-- **Deterministic tool nodes** (`apply_jobs`, `outreach`, `persist`) execute actions; they never rely on LLM instruction-following for consequential operations.
-- **Idempotency** is enforced by run_id/thread_id checkpointing + dedupe keys (job URL + resume hash; contact + channel + message hash).
+## Failure isolation
 
-See [05-agent-workflow.md](05-agent-workflow.md) for the graph definition, [04-data-model.md](04-data-model.md) for persistence, [07-scheduling.md](07-scheduling.md) for scheduling.
+A failure in one source (Workflow A or B) does not stop the other workflow. Each
+workflow runs in its own graph branch; errors are recorded per-run and the run
+continues with the other source.

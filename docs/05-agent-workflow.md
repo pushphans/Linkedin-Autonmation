@@ -1,120 +1,98 @@
-# 05 — Agent Workflow (LangGraph)
+# 05 — Agent workflow
 
-The backend runs one LangGraph workflow. LangGraph owns sequencing; the LLM (a Deep Agents node) owns reasoning (matching, drafting).
-
-## Graph shape
+One LangGraph run per cron tick. Workflows A and B run independently so a failure
+in one does not stop the other. Every outgoing action passes the policy gate.
 
 ```
-START -> ingest -> discover_jobs -> reason
-                     |          |
-                     |          v
-                     |    apply_jobs  (Easy Apply jobs via apply tool)
-                     |    outreach    (non-Easy-Apply jobs: cold email to HR)
-                     v
-                  persist -> END
+START → ingest_profile → [ workflow_a | workflow_b ] → match_and_draft → policy_gate → actions → records → END
 ```
 
-Edges (unconditional; `apply_jobs` and `outreach` are no-ops when their input list is empty):
+## Ingest: resume profile + fixed answers
 
-```python
-builder.add_edge(START, "ingest")
-builder.add_edge("ingest", "discover_jobs")
-builder.add_edge("discover_jobs", "reason")
-builder.add_edge("reason", "apply_jobs")
-builder.add_edge("reason", "outreach")
-builder.add_edge("apply_jobs", "persist")
-builder.add_edge("outreach", "persist")
-builder.add_edge("persist", END)
-```
+1. Parse the resume PDF into a **profile file**: skills, experience, projects,
+   target titles, locations. You review it once.
+2. Keep a **second file of fixed answers**: notice period, work authorization,
+   expected pay and similar. These are the only values the system may state.
 
-## State schema (PipelineState)
+The LLM must never invent facts about the candidate (experience, salary, notice
+period). Unknown Easy Apply questions → abandon and mark `needs_review`.
 
-```python
-from typing import TypedDict, Optional, List
+## Workflow A — LinkedIn (assist by default)
 
-class PipelineState(TypedDict, total=False):
-    # run metadata
-    run_id: str
-    trigger: str            # "schedule" | "manual"
-    config: dict            # settings from Supabase (max_applies_per_day, keywords, dry_run)
-    # resume
-    resume: Optional[dict]
-    # discovery + matching
-    jobs: List[dict]
-    matches: List[dict]
-    selected_jobs: List[dict]
-    # outreach
-    contacts: List[dict]
-    messages: List[dict]    # drafted/sent outreach messages
-    # results
-    applications: List[dict]
-    error: Optional[str]
-```
+`LINKEDIN_MODE=assist` finds and prepares everything **without touching your
+LinkedIn account**. You click apply.
 
-## Nodes
+1. Read LinkedIn job-alert emails from Gmail and extract title, company,
+   location and link.
+2. Drop duplicates (`source + external ID`), apply keyword filters, then score
+   the rest 0–100 with a one-line reason.
+3. For scores ≥ 70, add the job to the Sheet with prepared answers and a cover
+   note.
+4. For external-apply jobs, keep the link in the queue so you can apply directly.
+5. Also for external-apply jobs, find one contact by company domain, then send an
+   email through the Workflow B gate.
+6. Draft a LinkedIn note for that person. **You send it**, because
+   non-connections need an invite note or InMail.
 
-| Node | Responsibility | Side effects |
-|---|---|---|
-| `ingest` | Load settings from Supabase; load the active resume (must be verifiable: contain content or a file). If no active resume → record error and stop (resume must be uploaded first). | Reads Supabase; may raise `MissingResumeError`. |
-| `discover_jobs` | Call the `search_jobs` tool (Playwright LinkedIn search; optional SerpAPI). Dedupe by job URL. | Fills `state.jobs`. |
-| `reason` | Match jobs to the resume (keyword overlap between job text and resume content); select matching jobs. | Writes `state.matches`, `state.selected_jobs`. |
-| `apply_jobs` | For each selected job that is an Easy Apply: call the `apply_job_on_linkedin` tool; each successful call records an application with status `applied`. | Fills `state.applications`. |
-| `outreach` | For each selected job that is not an Easy Apply: find the company HR contact (from outreach contacts) and draft a cold email with the resume attached; send via `send_email_via_gmail` if available (status `sent`), otherwise `draft`. | Fills `state.messages`, `state.contacts`. |
-| `persist` | Upsert jobs, applications, contacts, messages to the DB; write `activity_logs`; store the run summary (run status); export applied jobs to CSV when `APPLY_EXPORT_CSV` is set. | DB writes; CSV export. |
+> A job-alert email carries little detail, so scores from it are rough. Paste the
+> full description into the Sheet to rescore.
 
-## Deep Agents node (`reason`)
+### Optional auto mode (Phase 4) — opt-in, capped, off by default
 
-The reasoning node is currently implemented deterministically (job-to-resume matching via `app.applyflow.select_jobs_for_resume`); a Deep Agents node may later take over reasoning (matching, drafting). It receives the resume + job list in the user message, and has access to tools (search jobs, read resume, search Gmail, search LinkedIn). Deterministic actions (apply, send) are still executed by tool code, not by the model.
+Using this risks your LinkedIn account, even with caps.
 
-```python
-from deepagents import create_deep_agent
+- Run locally in a visible browser with your own saved profile. You log in by
+  hand.
+- Submit **Easy Apply only**, at most **5 a day**.
+- Answer **only** from the fixed-answers file. On an unknown question, abandon
+  and mark `needs_review`.
+- On any CAPTCHA, verification or warning, **stop, switch the kill switch on and
+  do not retry**. No stealth, no fingerprint spoofing, no CAPTCHA bypass.
 
-def search_jobs(query: str) -> list:
-    """Find jobs matching the query."""
-    ...
+## Workflow B — funded startup outreach
 
-def get_resume() -> dict:
-    """Return the active resume."""
-    ...
+Apollo can do the discovery itself, so **no Wellfound scraper** is used.
 
-agent = create_deep_agent(
-    model="openai:gpt-5",          # or "google_genai:gemini-4", "anthropic:claude-sonnet-4-6"
-    tools=[search_jobs, get_resume],
-    system_prompt="You match jobs to the resume, select the best ones, find recruiter contacts, and draft outreach messages.",
-)
+1. **Discover** with Apollo Company Search: employees `11,50`, latest funding
+   within 180 days, and job titles such as Flutter developer or AI engineer.
+   Costs 1 credit per page of up to 100 companies.
+2. **Or import** domains you pick while browsing Wellfound or the YC directory,
+   through the Sheet's `Leads` tab → `POST /leads/import`.
+3. **Dedupe** by domain and check the company careers page for a matching role.
+4. **Find people** with People Search. At this size, try founder, CTO or
+   engineering head before HR.
+5. **Enrich** only the one chosen person. Request email, not phone, and keep
+   verified addresses only. (Enrichment costs 1 credit/email; cap 3/day.)
+6. **Draft** under 120 words: one real detail about the company, your most
+   relevant project, resume link, and an easy way to decline.
+7. **Approve** the first 20 emails by hand in the Sheet. Automatic sending can be
+   switched on after that.
+8. **Track** replies and bounces. Stop follow-ups on any reply and add opt-outs
+   to a suppression list.
 
-result = agent.invoke({
-    "messages": [{"role": "user", "content": "Match these jobs to this resume..."}]
-})
-```
+> Seed is a funding stage, not a headcount. Filter on funding date and on 11–50
+> employees separately. If the Apollo API is blocked on your plan, export a CSV
+> from the Apollo website and load it through `POST /leads/import`.
 
-The node converts the agent's final answer into graph state (`matches`, `selected_jobs`, `contacts`, `messages`). The model can also be an initialized LangChain chat model instance.
+## Match and draft
 
-## Tools (deterministic tool registry)
+- LLM builds the structured profile once, then scores each job 0–100 against it
+  with a one-line reason. Threshold to act: **70**.
+- Writes a cover note (LinkedIn) and an outreach draft (Workflow B), using only
+  the fixed-answers file for personal facts.
 
-| Tool | Description | Implementation |
-|---|---|---|
-| `search_jobs` | Find jobs by keywords | Playwright LinkedIn search; optional SerpAPI/Tavily |
-| `apply_job_on_linkedin` | Apply to a job with the resume | Playwright (see [09-linkedin-automation.md](09-linkedin-automation.md)) |
-| `send_email_via_gmail` | Send cold email from your Gmail | Gmail API (see [10-cold-email-and-outreach.md](10-cold-email-and-outreach.md)) |
-| `send_linkedin_dm` | Send a DM on LinkedIn | Playwright |
-| `search_gmail` | Find recruiter emails in your mailbox | Gmail API |
-| `find_linkedin_profiles` | Find recruiters on LinkedIn | Playwright / search tool |
-| `save_*` | Persist records (jobs, applications, contacts, messages, logs) | Supabase |
+## Policy gate
 
-## Invocation and checkpointing
+Every outgoing action passes here. The gate refuses the action when any of these
+hold:
 
-```python
-from langgraph.checkpoint.memory import MemorySaver
+| Check | Rule |
+|---|---|
+| Kill switch | `POST /kill` set → refuse all sending/submission |
+| Dry run | `DRY_RUN=true` (default) → log what would happen, send/submit nothing |
+| Score | job score < 70 → skip |
+| Duplicate | already applied / already contacted / suppressed → skip |
+| Caps | auto Easy Apply ≤ 5/day; outreach emails ≤ 10/day; people/company ≤ 1/30d; follow-ups ≤ 1/contact; enrichment ≤ 3/day |
+| Approval | outreach email not approved in Sheet (while approval on) → hold in review queue |
 
-graph = builder.compile(checkpointer=MemorySaver())
-
-result = graph.invoke(
-    {"trigger": "schedule", "run_id": "run-123"},
-    config={"configurable": {"thread_id": "run-123"}},
-)
-```
-
-For production, use a Postgres checkpointer (e.g. `langgraph-checkpoint-postgres`) or a Supabase-backed store so runs survive restarts. Idempotency comes from `thread_id = run_id`, dedupe keys (job URL + resume hash; contact + channel + message hash), and `already_applied` status.
-
-See [04-data-model.md](04-data-model.md) for the persistence layer.
+Caps hold **across all runs**, not per run (counted from PostgreSQL).

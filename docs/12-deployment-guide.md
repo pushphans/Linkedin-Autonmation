@@ -1,93 +1,81 @@
-# 12 — Deployment Guide
+# 12 — Deployment guide (own machine)
 
-Deploy in this order: Supabase → backend (Render) → frontend (Netlify) → Gmail/LLM secrets → LinkedIn session.
+Version 1 runs on **your own machine**. Cron runs only while that machine is on.
+No Render, no Netlify in v1.
 
 ## 0. Prerequisites
 
-- GitHub repo (this repo).
-- Accounts: Render, Netlify, Supabase, Google Cloud, LLM provider (OpenAI / Google Gemini / Anthropic).
+- Python 3.11+, PostgreSQL (or SQLite fallback for local dev).
+- A Gmail account you control (**not** your employer's) with job alerts enabled.
+- Google Cloud project with Gmail (SMTP/IMAP app password or API) and Google
+  Sheets API + service account.
+- Apollo API key (test access first — see Phase 0).
+- An LLM API key.
 
-## 1. Supabase
-
-1. Create a project at supabase.com.
-2. Run the SQL in [04-data-model.md](04-data-model.md) (Supabase SQL editor). (For local development without Supabase, use the SQLite fallback in `backend/app/db.py` — see [04-data-model.md](04-data-model.md).)
-3. Note `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`.
-
-## 2. Backend layout (proposed)
-
-```
-backend/
-  requirements.txt
-  render.yaml              # web + cron services (see 07-scheduling.md)
-  app/
-    main.py                # FastAPI app (REST API)
-    scheduler.py           # cron entry: python -m app.scheduler
-    graph.py               # LangGraph workflow (see 05-agent-workflow.md)
-    db.py                  # SQLite/local DB (Supabase later)
-    state.py               # shared LangGraph state
-    tools.py               # tool stubs (Playwright/Gmail/LLM not configured yet)
-    nodes/                 # LangGraph nodes (ingest, discover_jobs, reason, apply_jobs, outreach, persist)
-  scripts/
-    linkedin_login.py      # one-time LinkedIn login + storage state
-```
-
-`requirements.txt` (versions from [03-tech-stack.md](03-tech-stack.md)):
-
-```text
-fastapi
-uvicorn
-langgraph>=1.3
-langchain>=1.7
-langchain-core>=1.9
-langchain-openai>=1.8
-deepagents>=0.7
-playwright
-google-api-python
-psycopg[binary]
-pydantic
-python-multipart
-```
-
-## 3. Deploy backend on Render (Blueprint)
-
-Push the backend folder to GitHub. In Render: **New → Blueprint**, select the repo. The included `render.yaml` creates:
-- web service `linkedin-api` (uvicorn) — serves the API.
-- cron service `linkedin-cron` (schedule `0 8 * * *`) — runs `python -m app.scheduler`.
-
-Set env vars (see [11-security-privacy.md](11-security-privacy.md)): `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, LLM key, Gmail credentials, `LINKEDIN_STORAGE_STATE`.
-
-## 4. Frontend on Netlify
-
-1. In Netlify: **Add new site → Import from Git** → select repo.
-2. Build command: `npm run build` (in `frontend/`).
-3. Publish directory: `frontend/dist`.
-4. Env var: `VITE_API_URL` = Render web service URL (e.g. `https://linkedin-api.onrender.com`). UI pages: Dashboard, Resume, Jobs, Applications, Cold Email (outreach), Activity Log (see [08-frontend-ui.md](08-frontend-ui.md)).
-
-## 5. Gmail / Google Cloud
-
-1. Create a project, enable **Gmail API** and **Google OAuth consent**.
-2. Download `credentials.json`; set `GOOGLE_APPLICATION_CREDENTIALS` to its path in Render env, or load it in code.
-3. OAuth scopes (see [11-security-privacy.md](11-security-privacy.md)): `gmail.send`, `gmail.readonly`, `userinfo.email`, `openid`.
-
-## 6. LLM
-
-Set one of `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` in Render env.
-
-## 7. LinkedIn session (storage state)
-
-1. Run `python scripts/linkedin_login.py` once (headed browser, manual login).
-2. Store the file `storage/linkedin.json` (gitignored) or upload it to the Supabase `browser_state` bucket; set `LINKEDIN_STORAGE_STATE` accordingly.
-
-## 8. Verify
+## 1. Install
 
 ```bash
-# health
-curl https://<render>/api/health
-
-# manual run (from the UI "Run now" or curl)
-curl -X POST https://<render>/api/run \
-  -H "apikey: $SUPABASE_ANON_KEY" -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
-  -H "Content-Type: application/json" -d '{"trigger": "manual"}'
+python -m venv .venv
+. .venv/Scripts/activate        # Windows (PowerShell)
+pip install -r backend/requirements.txt
+playwright install chromium     # only needed for auto mode (Phase 4)
 ```
 
-Then check Supabase tables (jobs, applications, outreach_contacts, outreach_messages, activity_logs) and the Netlify UI pages.
+## 2. Configure `.env` (gitignored)
+
+Copy `.env.example` to `.env` and fill in:
+
+```
+RUNS_API_KEY=...
+DATABASE_URL=postgresql://user:pass@localhost:5432/jobapp
+GMAIL_ADDRESS=you@gmail.com
+GMAIL_APP_PASSWORD=...
+GOOGLE_SHEET_ID=...
+GOOGLE_SERVICE_ACCOUNT_JSON=/path/to/service-account.json
+APOLLO_API_KEY=...
+LLM_API_KEY=...
+DRY_RUN=true
+LINKEDIN_MODE=assist
+```
+
+## 3. Database
+
+```bash
+# PostgreSQL: run docs/04-data-model.md SQL, or:
+python -m app.migrate            # applies schema (idempotent)
+# Local dev without Postgres: SQLite fallback (same tables) is used automatically.
+```
+
+## 4. Run the server
+
+```bash
+PYTHONPATH=backend uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+## 5. Cron
+
+```
+0 */2 * * * /path/to/trigger_run.sh
+```
+
+`trigger_run.sh` calls `POST /runs` with the API key (see
+[07-scheduling.md](07-scheduling.md)).
+
+## 6. Verify
+
+```bash
+curl http://localhost:8000/health
+curl -X POST http://localhost:8000/runs -H "X-API-Key: $RUNS_API_KEY"
+curl http://localhost:8000/runs/<run_id> -H "X-API-Key: $RUNS_API_KEY"
+```
+
+Check the Sheet tabs (Jobs/Outreach/Leads/Runs) and the `runs` table. With
+`DRY_RUN=true` (default) nothing is sent or submitted — the run logs what it
+would have done.
+
+## Phase 0 checks (before building on external services)
+
+Run `python -m app.phase0_check` (or `scripts/phase0_check.py`). It verifies:
+Apollo key on Company Search, People Search and one enrichment; a test email to
+yourself; one Sheet write; LinkedIn job alerts arriving in Gmail. **Report
+failures instead of working around them.**

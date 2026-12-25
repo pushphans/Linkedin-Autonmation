@@ -1,107 +1,125 @@
-# 04 — Data Model (Supabase)
+# 04 — Data model
 
-All tables live in the `public` schema of the Supabase Postgres database. Run the SQL below in the Supabase SQL editor (or via `supabase db push`).
+PostgreSQL is the source of truth. The Google Sheet is a mirror you can act on
+(see [08-sheet-mirror.md](08-sheet-mirror.md)). For local development without
+PostgreSQL, a SQLite fallback with the same tables is provided.
 
-## Local SQLite fallback
+## Tables and unique keys
 
-For local development without Supabase, the same schema is available as a SQLite file via `backend/app/db.py` (`init_db(path)`, default `backend/data/app.db`).
+| Table | Unique key |
+|---|---|
+| `companies` | domain |
+| `jobs` | source + external ID |
+| `contacts` | email |
+| `applications` | job |
+| `outreach` | contact + channel + sequence step |
+| `runs` | run ID |
+| `suppression` | email or domain |
+
+## Schema (PostgreSQL)
 
 ```sql
--- Active resume per run (resume uploaded from the UI)
-create table if not exists public.resumes (
+create table if not exists companies (
   id uuid primary key default gen_random_uuid(),
-  file_name text not null,
-  file_path text,
-  content text,
-  is_active boolean not null default false,
+  domain text not null unique,
+  name text,
+  employees_min int,
+  employees_max int,
+  funding_stage text,
+  funding_date date,
+  careers_url text,
   created_at timestamptz not null default now()
 );
 
--- Jobs discovered from job search
-create table if not exists public.jobs (
+create table if not exists jobs (
   id uuid primary key default gen_random_uuid(),
+  source text not null,              -- 'linkedin_alert' | 'apollo' | 'manual'
+  external_id text not null,         -- LinkedIn job id, Apollo id, or URL hash
+  company_id uuid references companies(id),
   title text not null,
-  company text,
-  url text unique,
-  source text,
   location text,
-  score numeric,
-  match_reason text,
-  discovered_at timestamptz not null default now()
+  url text,
+  score int,                         -- 0..100
+  reason text,                       -- one-line LLM reason
+  apply_type text,                   -- 'easy_apply' | 'external'
+  status text not null default 'queued',  -- queued | applied | needs_review | skipped | failed
+  created_at timestamptz not null default now(),
+  unique (source, external_id)
 );
 
--- One row per application attempt (what was applied, and the result)
-create table if not exists public.applications (
+create table if not exists contacts (
   id uuid primary key default gen_random_uuid(),
-  job_id uuid references public.jobs(id),
-  resume_id uuid references public.resumes(id),
-  run_id text,
-  status text not null default 'pending',  -- pending | applied | skipped | failed | already_applied
-  applied_at timestamptz,
-  error_message text,
-  raw_payload jsonb default '{}'::jsonb
-);
-
--- Recruiters/contacts discovered from job results, Gmail search, or LinkedIn search
-create table if not exists public.outreach_contacts (
-  id uuid primary key default gen_random_uuid(),
+  company_id uuid references companies(id),
   name text,
-  email text,
+  role text,
+  email text unique,
   linkedin_url text,
-  company text,
-  source text,
-  found_at timestamptz not null default now()
+  enriched boolean not null default false,
+  created_at timestamptz not null default now()
 );
 
--- Cold email / DM sends (channel = email | linkedin_dm)
-create table if not exists public.outreach_messages (
+create table if not exists applications (
   id uuid primary key default gen_random_uuid(),
-  contact_id uuid references public.outreach_contacts(id),
-  channel text not null,
-  subject text,
-  body text,
-  status text not null default 'sent',  -- sent | failed | pending
-  sent_at timestamptz,
-  run_id text,
+  job_id uuid not null unique references jobs(id),
+  resume_profile text,               -- path to the structured profile file
+  status text not null default 'prepared',  -- prepared | applied | needs_review | failed
+  applied_at timestamptz,
   error_message text
 );
 
--- Activity log for every run/action
-create table if not exists public.activity_logs (
-  id bigint generated always as identity primary key,
-  run_id text,
-  level text not null,  -- info | warn | error
-  message text not null,
-  created_at timestamptz not null default now()
+create table if not exists outreach (
+  id uuid primary key default gen_random_uuid(),
+  contact_id uuid not null references contacts(id),
+  channel text not null,             -- 'email' | 'linkedin_note'
+  sequence_step int not null default 1,
+  subject text,
+  body text,
+  approved boolean not null default false,
+  status text not null default 'draft',  -- draft | approved | sent | replied | bounced | suppressed
+  sent_at timestamptz,
+  reply_at timestamptz,
+  unique (contact_id, channel, sequence_step)
 );
 
--- Key/value settings (e.g. max_applies_per_day, keywords, dry_run)
-create table if not exists public.settings (
-  key text primary key,
-  value text
+create table if not exists runs (
+  id uuid primary key,
+  started_at timestamptz not null default now(),
+  finished_at timestamptz,
+  status text not null default 'running',  -- running | completed | failed | killed
+  found int not null default 0,
+  applied int not null default 0,
+  emailed int not null default 0,
+  errors jsonb not null default '[]'::jsonb
 );
 
--- Indexes
-create index if not exists idx_jobs_url on public.jobs(url);
-create index if not exists idx_applications_job_id on public.applications(job_id);
-create index if not exists idx_applications_status on public.applications(status);
-create index if not exists idx_outreach_messages_contact_id on public.outreach_messages(contact_id);
-create index if not exists idx_activity_logs_run_id on public.activity_logs(run_id);
+create table if not exists suppression (
+  id uuid primary key default gen_random_uuid(),
+  email text,
+  domain text,
+  reason text,
+  created_at timestamptz not null default now(),
+  unique (email, domain)
+);
 ```
 
-## Storage (files)
+## Indexes
 
-- Resume files are stored in the Supabase Storage bucket `resumes` (path recorded in `resumes.file_path`).
-- The LinkedIn browser storage state (login session) can also be stored in a bucket `browser_state` (path recorded in `settings` under key `linkedin_storage_state_path`).
+```sql
+create index if not exists idx_jobs_source_external on jobs(source, external_id);
+create index if not exists idx_jobs_status on jobs(status);
+create index if not exists idx_outreach_status on outreach(status);
+create index if not exists idx_suppression_email on suppression(email);
+create index if not exists idx_suppression_domain on suppression(domain);
+```
 
-## Row semantics (what "kaha kya apply kar diya" means)
+## Row semantics
 
-- `jobs` → every job found by search (deduped by URL).
-- `applications` → one row per apply attempt for a job, with `status`:
-  - `applied` — apply submitted successfully on LinkedIn.
-  - `already_applied` — same job + same resume already applied in a previous run (idempotent skip).
-  - `skipped` — job below match threshold / user cap reached.
-  - `failed` — apply attempt errored (with `error_message`).
-- `outreach_contacts` → recruiters found via job results, Gmail search, or LinkedIn search.
-- `outreach_messages` → cold email / DM sends, with `channel` (`email` | `linkedin_dm`) and `status` (`sent` | `failed` | `pending`).
-- `activity_logs` → one row per run/action (level: info/warn/error).
+- `companies` → every company discovered (Apollo or pasted), deduped by domain.
+- `jobs` → every job found by either workflow, deduped by `source + external ID`.
+- `contacts` → the one or two people chosen per company (founder/CTO/eng head/HR).
+- `applications` → one row per job; `prepared` in assist mode, `applied` in auto
+  mode, `needs_review` when an Easy Apply question is unknown.
+- `outreach` → one row per (contact, channel, sequence step); follow-ups are
+  step 2, only sent 5 days later and only without a reply.
+- `runs` → one row per run; counts and errors for the Sheet Runs tab.
+- `suppression` → opt-outs and bounces; never emailed again.

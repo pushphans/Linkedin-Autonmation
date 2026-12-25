@@ -1,44 +1,54 @@
-# 01 — Vision, Goals & Principles
+# 01 — Vision, goals, scope and limits
 
-## Vision
+## Goal
 
-A self-hosted automation ("LinkedIn Autonmation") with three behaviors. All of it is driven from the **Netlify UI** (frontend) and runs on a schedule (Render cron). The backend uses **LangChain / LangGraph / Deep Agents** for reasoning and orchestration, **Playwright** for browser automation on LinkedIn, **Supabase** for persistence, and the **Gmail API** for cold email.
+One endpoint, hit every 2 hours, finds relevant roles, prepares applications and
+outreach, and logs every action. **Success means replies and interviews, not send
+volume.**
 
-1. **Resume + job apply**
-   - You upload your resume from the UI (Netlify frontend).
-   - The system searches jobs (LinkedIn), matches them against your resume using an LLM, and applies to LinkedIn via browser automation.
-   - Every action is recorded: which jobs were found, matched, and what happened on apply (applied / skipped / failed / already applied).
+## Scope
 
-2. **Cold email + outreach**
-   - The system discovers recruiters (from job results, your Gmail, and LinkedIn search).
-   - Where a recruiter email or LinkedIn profile is found, it sends a cold email from your Gmail, or a LinkedIn DM — whichever channel is available.
-   - Every send is recorded.
+- **In scope (v1):** LinkedIn job-alert parsing → apply queue; startup outreach
+  via Apollo or pasted domains; LLM resume scoring; policy gate; Gmail send;
+  PostgreSQL records mirrored to a Google Sheet; cron every 2h.
+- **Out of scope for v1:** a web UI, multiple users, phone numbers, and any site
+  other than LinkedIn, Gmail, Google Sheets and Apollo.
 
-3. **Automatic scheduling**
-   - A scheduled run (Render cron) executes the pipeline daily (or on a configurable schedule).
-   - You can also trigger a run manually from the UI/API.
+## Feasibility verdicts
 
-## Goals
+| Step | Verdict | How this PRD does it |
+|---|---|---|
+| Read resume, score jobs | Yes | LLM builds a structured profile and scores each job |
+| Find LinkedIn jobs | Yes | Parse LinkedIn job-alert emails; no bot needed |
+| Auto Easy Apply | Technically possible, against LinkedIn rules | Opt-in, capped, off by default |
+| Auto-message HR on LinkedIn | Not recommended | Draft only; you send it |
+| Scrape Wellfound | Against Wellfound terms | Apollo funding filters, or paste domains by hand |
+| Find funded 11–50 person companies | Yes, if your Apollo plan allows | Apollo Company Search filters |
+| Get every contact from Apollo | No | Pick one or two people; coverage is not complete |
+| Cron every 2 hours, log to Sheet | Yes | One POST endpoint |
 
-| # | Goal |
-|---|------|
-| G1 | Resume upload via UI; resume is saved (Supabase) and reusable. |
-| G2 | Record everything: found jobs, matches, applies, outreach — saved in Supabase. |
-| G3 | Job search + apply on LinkedIn. |
-| G4 | Cold email feature: find recruiter profiles/emails, then DM or email via Gmail. |
-| G5 | Scheduled execution + manual trigger. |
-| G6 | UI hosted on Netlify (static frontend, backend on Render). |
+## Limits (proposed defaults, not platform-published safe limits)
 
-## Non-goals
+| Setting | Default |
+|---|---|
+| `DRY_RUN` | `true` |
+| `LINKEDIN_MODE` | `assist` |
+| Minimum match score to act | 70 of 100 |
+| Auto Easy Apply per day (`auto` mode only) | 5 |
+| Automated LinkedIn messages | 0 |
+| Outreach emails per day | 10 |
+| People emailed per company in 30 days | 1 |
+| Follow-ups per contact | 1, after 5 days, only without a reply |
+| Apollo enrichment credits per day | 3 |
 
-- No LinkedIn account creation or credential sharing outside the user's own account.
-- No auto-acceptance of connection requests or other actions not listed above.
-- No marketplace/API-key-based job sources beyond what is documented (LinkedIn via Playwright; optional SerpAPI/Tavily).
+## Kill switch
 
-## Principles
+`POST /kill` stops all sending and submitting at once. While the kill switch is
+on, no outgoing action leaves the system, regardless of mode or caps.
 
-1. **Idempotent** — a scheduled run must not duplicate applies. Jobs already applied (same job + same resume) are skipped and recorded as `already_applied`.
-2. **Record everything** — every job, match, application, contact, and message is persisted (Supabase) with timestamps and status. The UI reads only from the API/Supabase.
-3. **Deterministic control, LLM for reasoning** — LangGraph orchestrates the flow (ingest → search → reason → apply/outreach → persist). The LLM (Deep Agents node) decides matches and drafts outreach messages; tool calls (search, apply, send) are executed by deterministic tool code, not by prompt instructions.
-4. **Safety limits** — configurable caps: max applies per day, daily keyword/queries, dry-run mode, and a manual "run now" to trigger on demand.
-5. **Compliance first** — the system automates a logged-in LinkedIn account via browser automation; respect LinkedIn's Terms of Service and rate limits. See [11-security-privacy.md](11-security-privacy.md).
+## Two parts that must not run hands-off
+
+- **LinkedIn actions** — bots/automation risk account restriction or shutdown.
+  Assist mode (default) never touches the account; auto mode is opt-in and capped.
+- **Wellfound data collection** — scraping is against Wellfound terms. Use Apollo
+  funding filters or paste domains by hand.
